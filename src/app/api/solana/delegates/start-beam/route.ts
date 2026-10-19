@@ -20,6 +20,8 @@ import { distributedRateLimit } from '@/lib/rate-limit';
  *      on-chain is still Pending until we call start_beam here).
  *   3. escrow_pda is set (viewer has funded the vault).
  *   4. Streamer has a solana_wallet on file (the escrow's `streamer` key).
+ *   5. The on-chain escrow's amount and duration match the booking (checked
+ *      inside the helper; 409 `escrow_mismatch` otherwise).
  *
  * The shared helper in @/lib/delegate-start-beam handles delegate lookup,
  * decryption, cranker signing, and tx send. Same helper is used by the
@@ -154,6 +156,11 @@ export async function POST(req: Request) {
         return NextResponse.json(
           { error: 'On-chain start failed', reason: 'chain_error', message: result.message },
           { status: 502 },
+        );
+      case 'escrow_mismatch':
+        return NextResponse.json(
+          { error: 'Escrow does not match booking', reason: 'escrow_mismatch', message: result.message },
+          { status: 409 },
         );
     }
   }

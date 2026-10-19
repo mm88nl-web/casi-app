@@ -41,6 +41,7 @@ import {
 import type { AnchorWallet } from '@solana/wallet-adapter-react';
 import { sha256 } from '@noble/hashes/sha256';
 import IDL from '@/idl/casi_escrow.json';
+import { beamEscrowMismatch, decodeEscrowState } from './casi-escrow-decoder';
 
 // ---------------------------------------------------------------------------
 // Constants — sourced from NEXT_PUBLIC_* env vars with safe devnet fallbacks.
@@ -107,6 +108,34 @@ export function deriveEscrowPda(
   const idBytes =
     escrowId instanceof Uint8Array ? escrowId : uuidToBytes(escrowId);
   return PublicKey.findProgramAddressSync([ESCROW_SEED, idBytes], programId);
+}
+
+/**
+ * Reads a beam's escrow account and checks it against the booking's price
+ * and duration (see `beamEscrowMismatch`). Returns null when it's safe to
+ * call `start_beam`, otherwise a reason to refuse. Every start path —
+ * delegated or wallet-signed — must call this first: the "paid" flag on a
+ * booking only proves a transaction touched the escrow, not what it locked.
+ */
+export async function verifyBeamEscrowMatchesBooking(
+  connection: Connection,
+  escrowId: string | number | bigint | Uint8Array,
+  booking: {
+    price_value?: number | string | null;
+    price_unit?: string | null;
+    duration_minutes?: number | string | null;
+  },
+): Promise<string | null> {
+  const [pda] = deriveEscrowPda(escrowId);
+  const info = await connection.getAccountInfo(pda, 'confirmed');
+  if (!info) return 'escrow not found on-chain';
+  const state = decodeEscrowState(info.data);
+  if (!state) return 'escrow account is malformed';
+  return beamEscrowMismatch(state, {
+    priceValue: Number(booking.price_value) || 0,
+    priceUnit: booking.price_unit ?? null,
+    durationMinutes: Number(booking.duration_minutes) || 0,
+  });
 }
 
 /**

@@ -232,6 +232,7 @@ async function approveBooking(booking: Record<string, any>, orig: Embed): Promis
         case 'expired':       hint = 'delegate expired — rotate in studio'; break;
         case 'no_cranker':    hint = 'cranker not configured'; break;
         case 'chain_error':   hint = `chain: ${result.message ?? 'unknown'}`; break;
+        case 'escrow_mismatch': hint = `escrow doesn't match booking: ${result.message} — deny it`; break;
         default:              hint = result.reason; break;
       }
       return updateMsg(

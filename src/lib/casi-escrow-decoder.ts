@@ -204,3 +204,59 @@ export function expectedEscrowMicroUsdc(params: {
     : priceValue * (durationMinutes / 60);
   return BigInt(Math.round(totalUsdc * 1_000_000));
 }
+
+/**
+ * The fields of an on-chain `EscrowState` account that booking verification
+ * needs. Offsets follow the layout in AGENTS.md / `EscrowState` in lib.rs:
+ * 8 discriminator, 4×32 pubkeys, then total_amount @136, duration_secs @144,
+ * start_timestamp @152, escrow_type @160, status @161.
+ */
+export type EscrowStateFields = {
+  totalAmount: bigint;
+  durationSecs: bigint;
+  /** 0 = Flash, 1 = Beam. */
+  escrowType: number;
+  /** 0 = Pending, 1 = Active (Settled/Cancelled close the account). */
+  status: number;
+};
+
+export function decodeEscrowState(data: Uint8Array): EscrowStateFields | null {
+  if (data.length < 162) return null;
+  const view = new DataView(data.buffer, data.byteOffset, data.length);
+  return {
+    totalAmount: view.getBigUint64(136, true),
+    durationSecs: view.getBigUint64(144, true),
+    escrowType: data[160],
+    status: data[161],
+  };
+}
+
+/**
+ * Compares a beam escrow against the booking it's supposed to fund. Returns
+ * null when they match, otherwise a short description of the first
+ * mismatch.
+ *
+ * `amount` and `duration_secs` are both chosen by whoever signs
+ * `initialize_escrow` — the program can't know what the booking costs. A
+ * correct amount alone isn't enough: settle pays the streamer
+ * `total × elapsed / duration_secs`, so an escrow funded for 5 minutes but
+ * declaring 500 would pay the streamer 1% when the beam ends on schedule.
+ * This must pass before `start_beam`, since that's when vesting begins.
+ */
+export function beamEscrowMismatch(
+  state: EscrowStateFields,
+  booking: { priceValue: number; priceUnit: string | null; durationMinutes: number },
+): string | null {
+  if (state.escrowType !== 1) return 'escrow is not a beam';
+  const expectedAmount = expectedEscrowMicroUsdc(booking);
+  if (state.totalAmount !== expectedAmount) {
+    return `escrow holds ${state.totalAmount} micro-USDC, booking costs ${expectedAmount}`;
+  }
+  // Mirrors overlay/page.tsx: durationSecsInt = Math.round(durationSeconds),
+  // stored as duration_minutes = durationSeconds / 60.
+  const expectedSecs = BigInt(Math.round(booking.durationMinutes * 60));
+  if (state.durationSecs !== expectedSecs) {
+    return `escrow lasts ${state.durationSecs}s, booking is ${expectedSecs}s`;
+  }
+  return null;
+}

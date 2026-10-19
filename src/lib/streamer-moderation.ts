@@ -59,6 +59,10 @@ export type BookingLike = {
   viewer_wallet?: string | null;
   /** For storage cleanup on end-early / expire. */
   storage_path?: string | null;
+  /** Checked against the on-chain escrow before start_beam. */
+  price_value?: number | string | null;
+  price_unit?: string | null;
+  duration_minutes?: number | string | null;
 };
 
 export type FlashLike = {
@@ -182,6 +186,7 @@ export function describeDelegateSettleFailure(
     case 'key_mismatch':  return 'Delegate secret unreadable (env rotated?) — rotate in Settings';
     case 'db_error':      return 'Delegate lookup failed — falling back to wallet';
     case 'chain_error':   return `On-chain settle failed: ${o.message ?? 'unknown'}`;
+    case 'escrow_mismatch': return `Escrow doesn't match this booking (${o.message ?? 'unknown'}) — deny it`;
     case 'network_error': return 'Network error — retrying with wallet';
     default:              return `Delegate settle failed (${o.reason ?? o.status ?? 'unknown'}) — falling back to wallet`;
   }
@@ -782,6 +787,9 @@ async function startSolanaBeamOnChain(
   // unfunded; we tolerate any non-ok and fall through to wallet signing.
   const delegated = await trySolanaStartDelegated(ctx.supabase, booking.id);
   if (delegated.ok) return { ok: true };
+  if (delegated.reason === 'escrow_mismatch') {
+    return { ok: false, message: describeDelegateSettleFailure(delegated) };
+  }
 
   if (!ctx.wallet) {
     return { ok: false, message: 'Connect your streamer wallet to approve this beam.' };
@@ -791,7 +799,15 @@ async function startSolanaBeamOnChain(
   }
 
   try {
-    const { CasiEscrowClient } = await import('@/lib/casi-escrow');
+    const { CasiEscrowClient, verifyBeamEscrowMatchesBooking } = await import('@/lib/casi-escrow');
+    // The delegated route already checks this, but the wallet path can be
+    // reached without it (no session, rate limit, network error).
+    const mismatch = await verifyBeamEscrowMatchesBooking(
+      ctx.connection, booking.escrow_seed ?? booking.id, booking,
+    );
+    if (mismatch) {
+      return { ok: false, message: `Escrow doesn't match this booking (${mismatch}) — deny it` };
+    }
     const anchorWallet = {
       publicKey: ctx.wallet.publicKey,
       signTransaction: ctx.wallet.signTransaction,

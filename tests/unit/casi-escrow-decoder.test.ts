@@ -5,6 +5,8 @@ import {
   parseCasiInstruction,
   decodeInitializeEscrowAmount,
   expectedEscrowMicroUsdc,
+  decodeEscrowState,
+  beamEscrowMismatch,
   CASI_IX_DISCRIMINATORS,
 } from '../../src/lib/casi-escrow-decoder';
 
@@ -250,6 +252,54 @@ describe('casi-escrow-decoder', () => {
 
     it('zero price returns zero', () => {
       expect(expectedEscrowMicroUsdc({ priceValue: 0, priceUnit: 'min', durationMinutes: 10 })).to.equal(0n);
+    });
+  });
+
+  describe('decodeEscrowState / beamEscrowMismatch', () => {
+    /** Raw EscrowState bytes laid out as in lib.rs (offsets from AGENTS.md). */
+    function escrowBytes(total: bigint, durationSecs: bigint, escrowType = 1, status = 0): Uint8Array {
+      const buf = new Uint8Array(8 + 32 * 4 + 8 + 8 + 8 + 1 + 1 + 1 + 1 + 8);
+      const view = new DataView(buf.buffer);
+      view.setBigUint64(136, total, true);
+      view.setBigUint64(144, durationSecs, true);
+      buf[160] = escrowType;
+      buf[161] = status;
+      return buf;
+    }
+    // 2 USDC/min for 5 min = 10 USDC over 300s.
+    const booking = { priceValue: 2, priceUnit: 'min', durationMinutes: 5 };
+
+    it('decodes amount, duration, type and status', () => {
+      expect(decodeEscrowState(escrowBytes(10_000_000n, 300n, 1, 1))).to.deep.equal({
+        totalAmount: 10_000_000n, durationSecs: 300n, escrowType: 1, status: 1,
+      });
+    });
+
+    it('returns null for a truncated account', () => {
+      expect(decodeEscrowState(new Uint8Array(161))).to.equal(null);
+    });
+
+    it('accepts an escrow that matches the booking', () => {
+      expect(beamEscrowMismatch(decodeEscrowState(escrowBytes(10_000_000n, 300n))!, booking)).to.equal(null);
+    });
+
+    it('rejects a correctly-priced escrow that declares a 100x longer duration', () => {
+      // Ending on schedule would vest 300/30000 = 1% to the streamer.
+      const got = beamEscrowMismatch(decodeEscrowState(escrowBytes(10_000_000n, 30_000n))!, booking);
+      expect(got).to.include('30000s');
+    });
+
+    it('rejects an underfunded escrow', () => {
+      expect(beamEscrowMismatch(decodeEscrowState(escrowBytes(1n, 300n))!, booking)).to.include('micro-USDC');
+    });
+
+    it('rejects a Flash escrow', () => {
+      expect(beamEscrowMismatch(decodeEscrowState(escrowBytes(10_000_000n, 300n, 0))!, booking)).to.include('not a beam');
+    });
+
+    it('handles sub-minute bookings (0.5 min = 30s)', () => {
+      const half = { priceValue: 2, priceUnit: 'min', durationMinutes: 0.5 };
+      expect(beamEscrowMismatch(decodeEscrowState(escrowBytes(1_000_000n, 30n))!, half)).to.equal(null);
     });
   });
 });

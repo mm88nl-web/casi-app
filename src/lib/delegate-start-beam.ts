@@ -19,6 +19,9 @@
  *   - reason=no_cranker → fall back to wallet-sign (or 503 on the API)
  *   - reason=chain_error → leave DB state untouched so manual recovery is
  *     possible via the Play Now button.
+ *   - reason=escrow_mismatch → the escrow doesn't hold what the booking
+ *     costs, or declares a different duration. Never fall back to a
+ *     wallet-signed start for this one; the booking should be denied.
  */
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
@@ -31,7 +34,7 @@ import {
 import { SOLANA_RPC, WALLET_ADAPTER_CLUSTER } from './solana-network';
 import { openSessionSecret } from './delegate-crypto';
 import { loadCrankerKeypair } from './cranker-keypair';
-import { CasiEscrowClient } from './casi-escrow';
+import { CasiEscrowClient, verifyBeamEscrowMatchesBooking } from './casi-escrow';
 import { logError, logWarn } from './observability';
 
 export type StartDelegatedReason =
@@ -42,7 +45,8 @@ export type StartDelegatedReason =
   | 'db_error'
   | 'decrypt_failed'
   | 'key_mismatch'
-  | 'chain_error';
+  | 'chain_error'
+  | 'escrow_mismatch';
 
 export type StartDelegatedResult =
   | { ok: true; signature: string; alreadyProcessed?: boolean }
@@ -66,6 +70,34 @@ export async function signStartBeamDelegated({
   escrowId: string | number;
   streamerWallet: string;
 }): Promise<StartDelegatedResult> {
+  const connection = new Connection(SOLANA_RPC, 'confirmed');
+
+  // ── Check the escrow matches the booking ─────────────────────────────────
+  // Before the delegate lookup so callers get this answer even when no
+  // delegate is installed. See verifyBeamEscrowMatchesBooking.
+  const { data: booking, error: bookingErr } = await supabase
+    .from('bookings')
+    .select('price_value, price_unit, duration_minutes')
+    .eq('id', bookingId)
+    .maybeSingle();
+  if (bookingErr || !booking) {
+    if (bookingErr) logError(scope, bookingErr, { booking_id: bookingId, step: 'booking' });
+    return { ok: false, reason: 'db_error' };
+  }
+  let mismatch: string | null;
+  try {
+    mismatch = await verifyBeamEscrowMatchesBooking(connection, escrowId, booking);
+  } catch (err) {
+    logError(scope, err, { booking_id: bookingId, step: 'verify_escrow' });
+    return { ok: false, reason: 'chain_error', message: err instanceof Error ? err.message : String(err) };
+  }
+  if (mismatch) {
+    logWarn(scope, 'escrow does not match booking — refusing start_beam', {
+      booking_id: bookingId, mismatch,
+    });
+    return { ok: false, reason: 'escrow_mismatch', message: mismatch };
+  }
+
   // ── Load + validate delegate row ─────────────────────────────────────────
   const { data: delegate, error: delegateErr } = await supabase
     .from('streamer_delegates')
@@ -112,8 +144,7 @@ export async function signStartBeamDelegated({
     return { ok: false, reason: 'no_cranker' };
   }
 
-  const connection = new Connection(SOLANA_RPC, 'confirmed');
-  const streamer   = new PublicKey(streamerWallet);
+  const streamer = new PublicKey(streamerWallet);
 
   // Minimal AnchorWallet shim — the client only uses it to build the
   // instruction; the real signing happens below with `[cranker, session]`.
