@@ -482,9 +482,13 @@ pub mod casi_escrow {
             signer,
         )?;
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to streamer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.streamer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -546,9 +550,13 @@ pub mod casi_escrow {
             signer,
         )?;
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to viewer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.viewer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -604,9 +612,13 @@ pub mod casi_escrow {
             signer,
         )?;
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to viewer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.viewer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -760,9 +772,13 @@ pub mod casi_escrow {
             )?;
         }
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to viewer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.viewer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -866,9 +882,13 @@ pub mod casi_escrow {
             )?;
         }
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to viewer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.viewer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -940,9 +960,13 @@ pub mod casi_escrow {
             signer,
         )?;
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to streamer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.streamer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -1012,9 +1036,13 @@ pub mod casi_escrow {
             signer,
         )?;
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to viewer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.viewer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -1176,9 +1204,13 @@ pub mod casi_escrow {
             signer,
         )?;
 
-        pda_close_account(
-            &ctx.accounts.vault,
+        // See sweep_and_close_vault: anything beyond total_amount someone
+        // sent to the vault goes to viewer_ata, so the close can't be blocked.
+        sweep_and_close_vault(
+            &mut ctx.accounts.vault,
+            &ctx.accounts.viewer_ata,
             ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.token_program,
             signer,
@@ -1246,6 +1278,42 @@ fn pda_transfer_checked<'info>(
         amount,
         mint.decimals,
     )
+}
+
+/// Moves whatever is still in `vault` to `sweep_to`, then closes `vault`.
+///
+/// Every exit path transfers exactly `escrow_state.total_amount` out of the
+/// vault before closing it. The vault is a plain associated token account,
+/// so anyone can send tokens to it, and SPL CloseAccount refuses a non-zero
+/// balance. Without this sweep, one micro-USDC sent to a vault would make
+/// every settle/cancel path for that escrow revert forever, freezing both
+/// the viewer's deposit and the streamer's earnings. The extra balance only
+/// ever comes from whoever sent it, so where it lands doesn't change any
+/// party's share of total_amount.
+fn sweep_and_close_vault<'info>(
+    vault: &mut InterfaceAccount<'info, TokenAccount>,
+    sweep_to: &InterfaceAccount<'info, TokenAccount>,
+    rent_destination: AccountInfo<'info>,
+    mint: &InterfaceAccount<'info, Mint>,
+    authority: &AccountInfo<'info>,
+    token_program: &Interface<'info, TokenInterface>,
+    signer_seeds: &[&[&[u8]]],
+) -> Result<()> {
+    // The cached deserialization predates this instruction's transfers.
+    vault.reload()?;
+    let leftover = vault.amount;
+    if leftover > 0 {
+        pda_transfer_checked(
+            vault,
+            sweep_to,
+            leftover,
+            mint,
+            authority,
+            token_program,
+            signer_seeds,
+        )?;
+    }
+    pda_close_account(vault, rent_destination, authority, token_program, signer_seeds)
 }
 
 fn pda_close_account<'info>(
