@@ -536,14 +536,38 @@ describe("casi-escrow — security review PoCs (2026-08-10)", () => {
   // reimburses whoever actually pays for a fresh counterparty ATA out of
   // that buffer. This test used to prove the caller/cranker took a real,
   // disproportionate SOL loss processing a dust-value stranger's escrow —
-  // it now proves the opposite: they're made whole (here, actually a little
-  // better off, since only one of the two pre-funded ATA-rent's worth was
-  // actually needed — the unspent remainder is a deliberate design choice,
-  // not a bug, see the fix's own comments in lib.rs for why an unconditional
-  // flat reimbursement was chosen over trying to detect exactly which ATAs
-  // were freshly created).
+  // it now proves the opposite: they're made exactly whole. Since 2026-11
+  // the reimbursement is the rent actually spent (see ensure_ata in lib.rs);
+  // before that it was a flat amount that left the caller holding the
+  // viewer's unused buffer.
   // =========================================================================
   describe("Fixed: ATA-rent cost asymmetry no longer falls on whoever processes a stranger's escrow", () => {
+    /** Lamport change for `who` in a confirmed tx, read off the ledger record. */
+    async function lamportDelta(sig: string, who: PublicKey): Promise<number> {
+      // Read the delta straight off the confirmed transaction's own ledger
+      // record rather than a follow-up getBalance() call — a plain
+      // before/after getBalance() pair on this localnet was observed to lag
+      // behind the transaction that had already confirmed (RPC read-after-
+      // write skew). getTransaction()'s history index can itself lag a beat
+      // behind confirmation, so poll briefly.
+      let tx: Awaited<ReturnType<typeof provider.connection.getTransaction>> = null;
+      for (let attempt = 0; attempt < 10 && !tx; attempt++) {
+        tx = await provider.connection.getTransaction(sig, {
+          commitment: "confirmed",
+          maxSupportedTransactionVersion: 0,
+        });
+        if (!tx) await sleep(300);
+      }
+      expect(tx, "transaction record should be retrievable").to.not.equal(null);
+      const keys = tx!.transaction.message.getAccountKeys();
+      for (let i = 0; i < keys.length; i++) {
+        if (keys.get(i)?.equals(who)) {
+          return (tx!.meta!.postBalances[i] ?? 0) - (tx!.meta!.preBalances[i] ?? 0);
+        }
+      }
+      throw new Error(`${who.toBase58()} not in transaction`);
+    }
+
     it("a caller settling a permissionless post-duration Beam is reimbursed for creating the OTHER party's fresh token account, out of the buffer the viewer pre-funded", async () => {
       // This mirrors the exact `init_if_needed, payer = <caller|cranker>`
       // pattern used by cancel_stale_pending (programs/casi-escrow/src/lib.rs,
@@ -629,42 +653,15 @@ describe("casi-escrow — security review PoCs (2026-08-10)", () => {
         .signers([cranker])
         .rpc();
 
-      // Read the lamport delta straight off the confirmed transaction's own
-      // ledger record rather than a follow-up getBalance() call — a plain
-      // before/after getBalance() pair on this localnet was observed to lag
-      // behind the transaction that had already confirmed (RPC read-after-
-      // write skew), which made a real, verified-on-ledger cost look like
-      // zero. meta.pre/postBalances is the authoritative record of what the
-      // transaction itself did and isn't subject to that race.
-      // getTransaction()'s history index can lag a beat behind the
-      // confirmation .rpc() already waited for on this localnet — poll
-      // briefly rather than assuming it's available on the first read.
-      let tx: Awaited<ReturnType<typeof provider.connection.getTransaction>> = null;
-      for (let attempt = 0; attempt < 10 && !tx; attempt++) {
-        tx = await provider.connection.getTransaction(sig, {
-          commitment: "confirmed",
-          maxSupportedTransactionVersion: 0,
-        });
-        if (!tx) await sleep(300);
-      }
-      expect(tx, "transaction record should be retrievable").to.not.equal(null);
-      const keys = tx!.transaction.message.getAccountKeys();
-      let crankerIndex = -1;
-      for (let i = 0; i < keys.length; i++) {
-        if (keys.get(i)?.equals(cranker.publicKey)) { crankerIndex = i; break; }
-      }
-      expect(crankerIndex).to.be.greaterThan(-1);
-      const spentLamports =
-        (tx!.meta!.preBalances[crankerIndex] ?? 0) - (tx!.meta!.postBalances[crankerIndex] ?? 0);
+      const spentLamports = -(await lamportDelta(sig, cranker.publicKey));
 
-      // Pre-fix, this was `expect(spentLamports).to.be.greaterThan(1_000_000)`
-      // — a real, uncompensated loss. Now: creating freshStreamerAta cost
-      // ~2,039,280 lamports, but the Beam pre-funded a 2x buffer (this
-      // escrow's viewer never needed their own ATA created — they already
-      // had one — so only half the buffer was actually spent on real ATA
-      // rent). Net, the caller comes out ahead by roughly one ATA-rent's
-      // worth: spentLamports is negative (their balance went UP).
-      expect(spentLamports).to.be.lessThan(0);
+      // Originally `expect(spentLamports).to.be.greaterThan(1_000_000)` —
+      // a real, uncompensated loss. Then a flat 2x reimbursement left the
+      // caller ~one ATA-rent AHEAD (the viewer's buffer, kept by the caller).
+      // Now the caller is reimbursed exactly the rent it spent creating
+      // freshStreamerAta: it comes out even (the tx fee is paid by the
+      // provider wallet, not the cranker).
+      expect(spentLamports).to.equal(0);
 
       // The escrow moved 100 micro-USDC (0.0001 USDC — effectively dust),
       // and the caller who processed it is NOT the one who ends up
@@ -673,6 +670,89 @@ describe("casi-escrow — security review PoCs (2026-08-10)", () => {
       // cranker (or any permissionless third-party cranker) processing
       // many such escrows no longer bleeds SOL doing so.
       expect(await balanceOf(freshStreamerAta)).to.equal(total); // full vest — duration elapsed
+    });
+
+    it("a caller who creates no token account is reimbursed nothing, and the viewer gets their whole ATA-rent buffer back", async () => {
+      // External report (2026-11): the flat reimbursement paid the caller
+      // the viewer's buffer even when both ATAs already existed — the
+      // common case. On CASI's delegated path the caller is CASI's own
+      // cranker, so viewers were paying the platform on every booking.
+      const total = 100n;
+      const duration = 2n;
+      const ATA_RENT_LAMPORTS = 2_039_280;
+
+      const viewer = Keypair.generate();
+      const streamer = Keypair.generate();
+      await airdrop(viewer.publicKey);
+      await airdrop(streamer.publicKey);
+      await registerStreamer(streamer);
+
+      const viewerAta = (
+        await getOrCreateAssociatedTokenAccount(provider.connection, payer, usdcMint, viewer.publicKey)
+      ).address;
+      await mintTo(provider.connection, payer, usdcMint, viewerAta, payer, total);
+      // The streamer already has an ATA too, so settle has nothing to create.
+      const streamerAta = (
+        await getOrCreateAssociatedTokenAccount(provider.connection, payer, usdcMint, streamer.publicKey)
+      ).address;
+
+      const escrowId = makeEscrowId();
+      const escrowPda = derivePda(escrowId, program.programId);
+      const vault = getAssociatedTokenAddressSync(usdcMint, escrowPda, true);
+
+      await program.methods
+        .initializeEscrow(escrowId, new BN(total.toString()), new BN(duration.toString()), TYPE_BEAM)
+        .accounts({
+          viewer: viewer.publicKey,
+          streamer: streamer.publicKey,
+          config: configPda,
+          escrowState: escrowPda,
+          vault,
+          viewerAta,
+          usdcMint,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([viewer])
+        .rpc();
+      await program.methods
+        .startBeam(escrowId)
+        .accounts({ streamer: streamer.publicKey, escrowState: escrowPda })
+        .signers([streamer])
+        .rpc();
+      await sleep(Number(duration) * 1000 + 1500);
+
+      const escrowLamports = (await provider.connection.getAccountInfo(escrowPda))!.lamports;
+      const vaultLamports = (await provider.connection.getAccountInfo(vault))!.lamports;
+
+      const cranker = Keypair.generate();
+      await airdrop(cranker.publicKey, 1);
+      const sig: string = await program.methods
+        .settleBeam(escrowId)
+        .accounts({
+          caller: cranker.publicKey,
+          streamer: streamer.publicKey,
+          viewer: viewer.publicKey,
+          escrowState: escrowPda,
+          vault,
+          streamerAta,
+          viewerAta,
+          usdcMint,
+          tokenProgram: TOKEN_PROGRAM_ID,
+          associatedTokenProgram: ASSOCIATED_TOKEN_PROGRAM_ID,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([cranker])
+        .rpc();
+
+      // Pre-fix the cranker gained 2 * ATA_RENT_LAMPORTS here.
+      expect(await lamportDelta(sig, cranker.publicKey)).to.equal(0);
+      // Everything escrow_state held — its rent plus the full 2x buffer —
+      // and the vault's rent go back to the viewer.
+      expect(escrowLamports).to.be.greaterThanOrEqual(2 * ATA_RENT_LAMPORTS);
+      expect(await lamportDelta(sig, viewer.publicKey)).to.equal(escrowLamports + vaultLamports);
+      expect(await balanceOf(streamerAta)).to.equal(total);
     });
   });
 });

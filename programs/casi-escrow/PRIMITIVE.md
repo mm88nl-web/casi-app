@@ -145,27 +145,20 @@ running a cranker.
 The fix: `initialize_escrow` pre-collects a SOL buffer from the buyer (1x
 ATA-rent for Flash, 2x for Beam — sized for `settle_beam`'s worst case of
 both counterparty ATAs needing creation in the same call) into the escrow's
-own PDA balance. Every settle-shaped instruction then reimburses whoever
-actually processes it — `reimburse_ata_rent` in `lib.rs` — out of that
-buffer, capped at what's actually there. Any portion never spent (the
-common case: most counterparties already have an ATA after their first
-payment) returns to the buyer along with the rest of the escrow's rent when
-it closes, exactly as before this existed.
+own PDA balance. Settle-shaped instructions create a missing counterparty
+ATA themselves (`ensure_ata` in `lib.rs`), measure exactly what the caller
+spent doing so, and reimburse that amount — usually zero — out of the
+buffer (`reimburse_ata_rent`). Everything left returns to the buyer when
+the escrow closes, so in the common case (both counterparties already have
+an ATA) the buyer gets the whole buffer back.
 
-This is a deliberately simple, **unconditional** flat reimbursement rather
-than trying to detect precisely which ATA(s) were freshly created this
-call — Anchor's account-constraint processing happens before your handler
-body runs, so there's no clean signal to check that without abandoning
-`init_if_needed`'s declarative sugar for manual CPI. The tradeoff: whoever
-processes a `settle_beam` on an escrow where the counterparty ATAs happened
-to already exist gets a small windfall (up to one ATA-rent's worth) instead
-of the buyer getting 100% of the unused buffer back. We consider this a
-feature, not a bug, for a permissionless primitive — it's a genuine
-(self-funded, bounded, never drawn from anyone but that escrow's own buyer)
-incentive for third-party cranks to exist independent of any one
-platform's own infrastructure, which is exactly the kind of resilience a
-"generic reusable primitive" should want. Fork and change this if your
-usecase wants the stricter behavior instead.
+These instructions deliberately don't use Anchor's `init_if_needed` for the
+counterparty ATAs: it runs before the handler and leaves no way to tell
+whether it created anything. An earlier version did use it, with a flat
+reimbursement paid on every call, which handed the buyer's unused buffer to
+whoever processed the escrow (reported externally, fixed 2026-11). If you
+fork this and want an incentive for third-party cranks, pay it explicitly
+rather than reintroducing that.
 
 ---
 

@@ -33,6 +33,8 @@ export const CASI_ERROR_NAMES = [
   'InvalidAdmin',               // 6017
   'TransferHookNotAllowed',     // 6018
   'AmountBelowMin',             // 6019
+  'InvalidCapFloor',            // 6020
+  'InvalidTokenAccount',        // 6021
 ] as const;
 
 export type CasiErrorName = (typeof CASI_ERROR_NAMES)[number];
@@ -62,6 +64,8 @@ const FRIENDLY: Record<CasiErrorName, string> = {
   InvalidAdmin:               'Invalid admin address.',
   TransferHookNotAllowed:     'This token mint uses a transfer hook and cannot be used with this program.',
   AmountBelowMin:             'Amount is below the minimum for this program.',
+  InvalidCapFloor:            'The minimum amount cannot be higher than the maximum.',
+  InvalidTokenAccount:        'A USDC account in this transaction belongs to the wrong owner or token.',
 };
 
 /**

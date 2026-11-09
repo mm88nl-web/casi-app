@@ -21,7 +21,10 @@ use anchor_lang::{
     system_program::{transfer, Transfer},
 };
 use anchor_spl::{
-    associated_token::AssociatedToken,
+    associated_token::{
+        create as create_ata, get_associated_token_address_with_program_id, AssociatedToken,
+        Create as CreateAta,
+    },
     token_interface::{
         close_account, transfer_checked, CloseAccount, Mint, TokenAccount, TokenInterface,
         TransferChecked,
@@ -64,16 +67,15 @@ pub const GLOBAL_CONFIG_VERSION: u8 = 1;
 
 /// Rent-exempt minimum for a fresh SPL/Token-2022 associated token account,
 /// as of the current cluster (2,039,280 lamports — matches the figure
-/// measured in docs/fable-security-review-2026-08-10.md Finding 3 and
-/// documented in AGENTS.md's cranker-balance section). Used to size the SOL
-/// buffer initialize_escrow pre-collects from the viewer and to cap how much
-/// any settle-shaped instruction reimburses whoever pays for a fresh
-/// counterparty ATA — see reimburse_ata_rent below. This closes the
-/// cost-asymmetry: previously whoever processed a stranger's escrow (the
-/// shared cranker, or a permissionless post-duration caller) ate this cost
-/// personally regardless of the escrow's size; now the escrow's own viewer
-/// pre-funds it and it flows to whoever actually does the work, with any
-/// unused portion returning to the viewer on close (same as it always has).
+/// measured in docs/fable-security-review-2026-08-10.md Finding 3). Used only
+/// to size the SOL buffer initialize_escrow pre-collects from the viewer: 1x
+/// for Flash, 2x for Beam (settle_beam may need to create both counterparty
+/// ATAs). Settle-shaped instructions reimburse whoever pays to create a
+/// missing counterparty ATA out of that buffer, for the rent actually spent
+/// (see ensure_ata / reimburse_ata_rent); the rest returns to the viewer
+/// when escrow_state closes. Before 2026-11 the reimbursement was a flat
+/// amount paid whether or not an ATA was created, so the caller kept the
+/// viewer's buffer in the common case where both ATAs already existed.
 pub const ATA_RENT_LAMPORTS: u64 = 2_039_280;
 
 /// Maximum lifetime for a session-key delegate. Caps the damage if a session
@@ -472,9 +474,21 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `streamer` spent creating a missing token account; 0 if
+        // none was needed. Only this much is reimbursed below.
+        let ata_rent_spent = ensure_ata(
+            &ctx.accounts.streamer_ata.to_account_info(),
+            &ctx.accounts.streamer.to_account_info(),
+            &ctx.accounts.streamer.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+
         pda_transfer_checked(
             &ctx.accounts.vault,
-            &ctx.accounts.streamer_ata,
+            ctx.accounts.streamer_ata.to_account_info(),
             total,
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -486,7 +500,7 @@ pub mod casi_escrow {
         // sent to the vault goes to streamer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.streamer_ata,
+            ctx.accounts.streamer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -501,7 +515,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.streamer.to_account_info(),
-            ATA_RENT_LAMPORTS,
+            ata_rent_spent,
         )?;
 
         emit!(FlashSettled {
@@ -540,9 +554,21 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `streamer` spent creating a missing token account; 0 if
+        // none was needed. Only this much is reimbursed below.
+        let ata_rent_spent = ensure_ata(
+            &ctx.accounts.viewer_ata.to_account_info(),
+            &ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.streamer.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+
         pda_transfer_checked(
             &ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             total,
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -554,7 +580,7 @@ pub mod casi_escrow {
         // sent to the vault goes to viewer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -567,7 +593,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.streamer.to_account_info(),
-            ATA_RENT_LAMPORTS,
+            ata_rent_spent,
         )?;
 
         emit!(FlashSettled {
@@ -604,7 +630,7 @@ pub mod casi_escrow {
 
         pda_transfer_checked(
             &ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             total,
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -616,7 +642,7 @@ pub mod casi_escrow {
         // sent to the vault goes to viewer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -748,10 +774,32 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `caller` spent creating missing token accounts; 0 if
+        // none were needed. Only this much is reimbursed below.
+        let streamer_ata_rent = ensure_ata(
+            &ctx.accounts.streamer_ata.to_account_info(),
+            &ctx.accounts.streamer.to_account_info(),
+            &ctx.accounts.caller.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+        let viewer_ata_rent = ensure_ata(
+            &ctx.accounts.viewer_ata.to_account_info(),
+            &ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.caller.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+        let ata_rent_spent = streamer_ata_rent.saturating_add(viewer_ata_rent);
+
         if streamer_amt > 0 {
             pda_transfer_checked(
                 &ctx.accounts.vault,
-                &ctx.accounts.streamer_ata,
+                ctx.accounts.streamer_ata.to_account_info(),
                 streamer_amt,
                 &ctx.accounts.usdc_mint,
                 &ctx.accounts.escrow_state.to_account_info(),
@@ -763,7 +811,7 @@ pub mod casi_escrow {
         if refund > 0 {
             pda_transfer_checked(
                 &ctx.accounts.vault,
-                &ctx.accounts.viewer_ata,
+                ctx.accounts.viewer_ata.to_account_info(),
                 refund,
                 &ctx.accounts.usdc_mint,
                 &ctx.accounts.escrow_state.to_account_info(),
@@ -776,7 +824,7 @@ pub mod casi_escrow {
         // sent to the vault goes to viewer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -790,7 +838,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.caller.to_account_info(),
-            ATA_RENT_LAMPORTS.saturating_mul(2),
+            ata_rent_spent,
         )?;
 
         emit!(BeamSettled {
@@ -858,10 +906,32 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `cranker` spent creating missing token accounts; 0 if
+        // none were needed. Only this much is reimbursed below.
+        let streamer_ata_rent = ensure_ata(
+            &ctx.accounts.streamer_ata.to_account_info(),
+            &ctx.accounts.streamer.to_account_info(),
+            &ctx.accounts.cranker.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+        let viewer_ata_rent = ensure_ata(
+            &ctx.accounts.viewer_ata.to_account_info(),
+            &ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.cranker.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+        let ata_rent_spent = streamer_ata_rent.saturating_add(viewer_ata_rent);
+
         if streamer_amt > 0 {
             pda_transfer_checked(
                 &ctx.accounts.vault,
-                &ctx.accounts.streamer_ata,
+                ctx.accounts.streamer_ata.to_account_info(),
                 streamer_amt,
                 &ctx.accounts.usdc_mint,
                 &ctx.accounts.escrow_state.to_account_info(),
@@ -873,7 +943,7 @@ pub mod casi_escrow {
         if refund > 0 {
             pda_transfer_checked(
                 &ctx.accounts.vault,
-                &ctx.accounts.viewer_ata,
+                ctx.accounts.viewer_ata.to_account_info(),
                 refund,
                 &ctx.accounts.usdc_mint,
                 &ctx.accounts.escrow_state.to_account_info(),
@@ -886,7 +956,7 @@ pub mod casi_escrow {
         // sent to the vault goes to viewer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -901,7 +971,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.cranker.to_account_info(),
-            ATA_RENT_LAMPORTS.saturating_mul(2),
+            ata_rent_spent,
         )?;
 
         emit!(BeamSettled {
@@ -950,9 +1020,21 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `cranker` spent creating a missing token account; 0 if
+        // none was needed. Only this much is reimbursed below.
+        let ata_rent_spent = ensure_ata(
+            &ctx.accounts.streamer_ata.to_account_info(),
+            &ctx.accounts.streamer.to_account_info(),
+            &ctx.accounts.cranker.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+
         pda_transfer_checked(
             &ctx.accounts.vault,
-            &ctx.accounts.streamer_ata,
+            ctx.accounts.streamer_ata.to_account_info(),
             total,
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -964,7 +1046,7 @@ pub mod casi_escrow {
         // sent to the vault goes to streamer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.streamer_ata,
+            ctx.accounts.streamer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -977,7 +1059,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.cranker.to_account_info(),
-            ATA_RENT_LAMPORTS,
+            ata_rent_spent,
         )?;
 
         emit!(FlashSettled {
@@ -1026,9 +1108,21 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `cranker` spent creating a missing token account; 0 if
+        // none was needed. Only this much is reimbursed below.
+        let ata_rent_spent = ensure_ata(
+            &ctx.accounts.viewer_ata.to_account_info(),
+            &ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.cranker.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+
         pda_transfer_checked(
             &ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             total,
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -1040,7 +1134,7 @@ pub mod casi_escrow {
         // sent to the vault goes to viewer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -1053,7 +1147,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.cranker.to_account_info(),
-            ATA_RENT_LAMPORTS,
+            ata_rent_spent,
         )?;
 
         emit!(FlashSettled {
@@ -1194,9 +1288,21 @@ pub mod casi_escrow {
         let signer_seeds: &[&[u8]] = &[ESCROW_SEED, escrow_id.as_ref(), &[bump]];
         let signer = &[signer_seeds];
 
+        // Rent `cranker` spent creating a missing token account; 0 if
+        // none was needed. Only this much is reimbursed below.
+        let ata_rent_spent = ensure_ata(
+            &ctx.accounts.viewer_ata.to_account_info(),
+            &ctx.accounts.viewer.to_account_info(),
+            &ctx.accounts.cranker.to_account_info(),
+            &ctx.accounts.usdc_mint,
+            &ctx.accounts.token_program,
+            &ctx.accounts.associated_token_program,
+            &ctx.accounts.system_program,
+        )?;
+
         pda_transfer_checked(
             &ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             total,
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -1208,7 +1314,7 @@ pub mod casi_escrow {
         // sent to the vault goes to viewer_ata, so the close can't be blocked.
         sweep_and_close_vault(
             &mut ctx.accounts.vault,
-            &ctx.accounts.viewer_ata,
+            ctx.accounts.viewer_ata.to_account_info(),
             ctx.accounts.viewer.to_account_info(),
             &ctx.accounts.usdc_mint,
             &ctx.accounts.escrow_state.to_account_info(),
@@ -1221,7 +1327,7 @@ pub mod casi_escrow {
         reimburse_ata_rent(
             &ctx.accounts.escrow_state.to_account_info(),
             &ctx.accounts.cranker.to_account_info(),
-            ATA_RENT_LAMPORTS,
+            ata_rent_spent,
         )?;
 
         emit!(StalePendingCancelled {
@@ -1260,7 +1366,7 @@ fn transfer_tokens<'info>(
 
 fn pda_transfer_checked<'info>(
     from: &InterfaceAccount<'info, TokenAccount>,
-    to: &InterfaceAccount<'info, TokenAccount>,
+    to: AccountInfo<'info>,
     amount: u64,
     mint: &InterfaceAccount<'info, Mint>,
     authority: &AccountInfo<'info>,
@@ -1270,7 +1376,7 @@ fn pda_transfer_checked<'info>(
     let accounts = TransferChecked {
         from:      from.to_account_info(),
         mint:      mint.to_account_info(),
-        to:        to.to_account_info(),
+        to,
         authority: authority.clone(),
     };
     transfer_checked(
@@ -1278,6 +1384,57 @@ fn pda_transfer_checked<'info>(
         amount,
         mint.decimals,
     )
+}
+
+/// Makes sure `ata` — already pinned by the accounts struct to the
+/// associated token account of `authority` for `mint` — exists, creating it
+/// with `payer`'s SOL if it doesn't. Returns the lamports `payer` actually
+/// spent: the new account's rent, or 0 when it already existed.
+///
+/// This replaces `init_if_needed` on settle-shaped instructions because
+/// Anchor runs that before the handler, leaving no way to tell whether an
+/// account was created. Without knowing, the ATA-rent buffer the viewer
+/// pre-paid was reimbursed to the caller on every call, so in the common
+/// case (both accounts already exist) the caller pocketed it instead of it
+/// returning to the viewer.
+fn ensure_ata<'info>(
+    ata: &AccountInfo<'info>,
+    authority: &AccountInfo<'info>,
+    payer: &AccountInfo<'info>,
+    mint: &InterfaceAccount<'info, Mint>,
+    token_program: &Interface<'info, TokenInterface>,
+    associated_token_program: &Program<'info, AssociatedToken>,
+    system_program: &Program<'info, System>,
+) -> Result<u64> {
+    if ata.data_is_empty() {
+        // Measured rather than assumed: lamports someone already sent to
+        // this address reduce what the payer has to put in.
+        let before = payer.lamports();
+        create_ata(CpiContext::new(
+            associated_token_program.to_account_info(),
+            CreateAta {
+                payer:            payer.clone(),
+                associated_token: ata.clone(),
+                authority:        authority.clone(),
+                mint:             mint.to_account_info(),
+                system_program:   system_program.to_account_info(),
+                token_program:    token_program.to_account_info(),
+            },
+        ))?;
+        return Ok(before.saturating_sub(payer.lamports()));
+    }
+
+    // Existing account: same checks Anchor's associated_token constraint
+    // made. Token and Token-2022 accounts both start with mint, then owner.
+    require_keys_eq!(*ata.owner, token_program.key(), CasiError::InvalidTokenAccount);
+    let data = ata.try_borrow_data()?;
+    require!(
+        data.len() >= 64
+            && data[0..32] == mint.key().to_bytes()
+            && data[32..64] == authority.key().to_bytes(),
+        CasiError::InvalidTokenAccount
+    );
+    Ok(0)
 }
 
 /// Moves whatever is still in `vault` to `sweep_to`, then closes `vault`.
@@ -1292,7 +1449,7 @@ fn pda_transfer_checked<'info>(
 /// party's share of total_amount.
 fn sweep_and_close_vault<'info>(
     vault: &mut InterfaceAccount<'info, TokenAccount>,
-    sweep_to: &InterfaceAccount<'info, TokenAccount>,
+    sweep_to: AccountInfo<'info>,
     rent_destination: AccountInfo<'info>,
     mint: &InterfaceAccount<'info, Mint>,
     authority: &AccountInfo<'info>,
@@ -1335,8 +1492,8 @@ fn pda_close_account<'info>(
 
 /// Reimburses up to `amount` lamports out of `escrow_state`'s own balance to
 /// `dest` — the ATA-rent buffer initialize_escrow pre-collected from the
-/// viewer, paid out here to whoever is actually settling/cranking this
-/// escrow. `escrow_state` is owned by this program, so adjusting its
+/// viewer, paid out here to whoever paid to create a missing counterparty
+/// ATA. Callers pass what ensure_ata measured, usually 0. `escrow_state` is owned by this program, so adjusting its
 /// lamports directly is valid without a CPI (unlike the SPL-token transfers
 /// above, which move funds owned by the token program).
 ///
@@ -1547,14 +1704,16 @@ pub struct ApproveFlash<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `streamer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `streamer` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = streamer,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = streamer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &streamer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub streamer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub streamer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -1592,14 +1751,16 @@ pub struct DenyFlash<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `viewer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `streamer` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = streamer,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = viewer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &viewer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub viewer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub viewer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -1695,23 +1856,27 @@ pub struct SettleBeam<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `streamer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `caller` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = caller,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = streamer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &streamer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub streamer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub streamer_ata: UncheckedAccount<'info>,
 
+    /// CHECK: `viewer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `caller` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = caller,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = viewer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &viewer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub viewer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub viewer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -1855,23 +2020,27 @@ pub struct SettleBeamDelegated<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `streamer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `cranker` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = cranker,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = streamer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &streamer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub streamer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub streamer_ata: UncheckedAccount<'info>,
 
+    /// CHECK: `viewer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `cranker` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = cranker,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = viewer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &viewer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub viewer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub viewer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -1924,14 +2093,16 @@ pub struct ApproveFlashDelegated<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `streamer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `cranker` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = cranker,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = streamer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &streamer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub streamer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub streamer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -1983,14 +2154,16 @@ pub struct DenyFlashDelegated<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `viewer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `cranker` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = cranker,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = viewer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &viewer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub viewer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub viewer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -2028,14 +2201,16 @@ pub struct CancelStalePending<'info> {
     )]
     pub vault: InterfaceAccount<'info, TokenAccount>,
 
+    /// CHECK: `viewer`'s associated token account, pinned by `address`.
+    /// Created in the handler when missing (see ensure_ata) so `cranker` is
+    /// reimbursed only for rent it actually spent.
     #[account(
-        init_if_needed,
-        payer  = cranker,
-        associated_token::mint          = usdc_mint,
-        associated_token::authority     = viewer,
-        associated_token::token_program = token_program,
+        mut,
+        address = get_associated_token_address_with_program_id(
+            &viewer.key(), &usdc_mint.key(), &token_program.key(),
+        ),
     )]
-    pub viewer_ata: InterfaceAccount<'info, TokenAccount>,
+    pub viewer_ata: UncheckedAccount<'info>,
 
     #[account(mint::token_program = token_program)]
     pub usdc_mint: InterfaceAccount<'info, Mint>,
@@ -2274,4 +2449,6 @@ pub enum CasiError {
     AmountBelowMin,
     #[msg("min_escrow_amount cannot exceed max_escrow_amount")]
     InvalidCapFloor,
+    #[msg("Token account does not belong to the expected owner and mint")]
+    InvalidTokenAccount,
 }
