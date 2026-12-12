@@ -29,6 +29,7 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import type { Connection, PublicKey, Transaction, VersionedTransaction } from '@solana/web3.js';
+import { parkSelfBeamOccupant, retireParkedSelfBeams } from './self-beam';
 
 export type ModerationResult =
   | {
@@ -213,13 +214,6 @@ export async function approveBooking(
     return { ok: true, optimistic: 'approved_queued' };
   }
 
-  // If a self-published booking is the current occupant, kick it first —
-  // same as a normal playNow — so the viewer's approval can actually go live.
-  if (occupant && occupant.payment_method === 'streamer') {
-    const kicked = await endBeamEarly(ctx, occupant, { skipAutoAdvance: true });
-    if (!kicked.ok) return kicked;
-  }
-
   // Direct branch: beam goes live. For solana we MUST start the on-chain
   // beam BEFORE flipping DB status so the vesting clock and the UI
   // countdown stay in lockstep. A failed chain call leaves the row
@@ -227,6 +221,13 @@ export async function approveBooking(
   if (booking.payment_method === 'solana') {
     const chainResult = await startSolanaBeamOnChain(ctx, booking);
     if (!chainResult.ok) return chainResult;
+  }
+
+  // If the streamer's own self-published content holds the slot, park it
+  // (not expire it): it comes back by itself once this viewer beam ends.
+  // Done after the chain start so a failed start leaves the self beam live.
+  if (occupant && occupant.payment_method === 'streamer' && booking.element_id) {
+    await parkSelfBeamOccupant(ctx.supabase, booking.element_id);
   }
 
   const updates = await Promise.all([
@@ -491,7 +492,20 @@ export async function playNowBooking(
   booking: BookingLike,
   currentActive: BookingLike | null,
 ): Promise<ModerationResult> {
-  if (currentActive) {
+  const publishingSelf = booking.payment_method === 'streamer';
+  // A viewer beam replacing the streamer's own self beam parks it (it comes
+  // back after); anything else on the slot is ended as before.
+  const parkCurrent =
+    !!currentActive && currentActive.payment_method === 'streamer' && !publishingSelf;
+
+  // Publishing new self content replaces older parked filler on this slot
+  // rather than queueing behind it. Retire it first, or clearing the slot
+  // below would bring it straight back.
+  if (publishingSelf && booking.element_id) {
+    await retireParkedSelfBeams(ctx.supabase, { elementId: booking.element_id });
+  }
+
+  if (currentActive && !parkCurrent) {
     const kicked = await endBeamEarly(ctx, currentActive, { skipAutoAdvance: true });
     if (!kicked.ok) return kicked;
   }
@@ -499,6 +513,10 @@ export async function playNowBooking(
   if (booking.payment_method === 'solana') {
     const startResult = await startSolanaBeamOnChain(ctx, booking);
     if (!startResult.ok) return startResult;
+  }
+
+  if (parkCurrent && booking.element_id) {
+    await parkSelfBeamOccupant(ctx.supabase, booking.element_id);
   }
 
   const { error: bErr } = await ctx.supabase
@@ -700,6 +718,10 @@ export async function endStreamCleanly(
   const tick = (step: EndStreamStep, id: string | null) => {
     hooks?.onProgress?.({ total, done, step, currentId: id });
   };
+
+  // Parked self beams would come back on stream as each slot is cleared
+  // below; the stream is ending, so throw them away first.
+  await retireParkedSelfBeams(ctx.supabase, { profileId: data.profileId });
 
   for (const b of data.actives) {
     const id = String(b.id);

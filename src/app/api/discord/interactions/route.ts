@@ -38,6 +38,7 @@ import { stripe }        from '@/lib/stripe';
 import { logError }      from '@/lib/observability';
 import { signStartBeamDelegated }   from '@/lib/delegate-start-beam';
 import { signApproveFlashDelegated, signDenyFlashDelegated } from '@/lib/delegate-flash';
+import { parkSelfBeamOccupant } from '@/lib/self-beam';
 
 const supabase = createClient(
   process.env.NEXT_PUBLIC_SUPABASE_URL!,
@@ -195,12 +196,14 @@ async function approveBooking(booking: Record<string, any>, orig: Embed): Promis
       );
     }
 
-    // Slot occupied → queue in DB only (escrow stays Pending until slot frees)
+    // Slot held by a viewer beam → queue in DB only (escrow stays Pending
+    // until slot frees). The streamer's own self-published content doesn't
+    // count: it gets parked once the on-chain start succeeds (below).
     if (element_id) {
       const { data: active } = await supabase
-        .from('bookings').select('id')
-        .eq('element_id', element_id).eq('status', 'active').limit(1);
-      if (active && active.length > 0) {
+        .from('bookings').select('id, payment_method')
+        .eq('element_id', element_id).eq('status', 'active');
+      if (active && active.some((b) => b.payment_method !== 'streamer')) {
         const { error: qErr } = await supabase.from('bookings')
           .update({ status: 'approved_queued' }).eq('id', id).eq('status', 'pending');
         if (qErr) {
@@ -240,6 +243,10 @@ async function approveBooking(booking: Record<string, any>, orig: Embed): Promis
       );
     }
 
+    // Beam started: park the self beam if it held the slot (it comes back
+    // when this one ends). The Helius webhook puts this beam's image up.
+    if (element_id) await parkSelfBeamOccupant(supabase, element_id);
+
     return updateMsg([{
       ...orig, color: GREEN,
       footer: { text: `✅ Approved on-chain via Discord · ${new Date().toUTCString()}` },
@@ -264,16 +271,16 @@ async function approveBooking(booking: Record<string, any>, orig: Embed): Promis
     }
   }
 
-  // ── DB: check if slot is occupied; queue if so ────────────────────────────
+  // ── DB: queue if a viewer beam holds the slot ─────────────────────────────
+  // The streamer's own self-published content gives way instead: it's
+  // parked and comes back by itself when this beam ends (same as Studio's
+  // Approve).
   let nextStatus: 'active' | 'approved_queued' = 'active';
+  let parkedId: string | number | null = null;
   if (element_id) {
-    const { data: active } = await supabase
-      .from('bookings')
-      .select('id')
-      .eq('element_id', element_id)
-      .eq('status', 'active')
-      .limit(1);
-    if (active && active.length > 0) nextStatus = 'approved_queued';
+    const occupant = await parkSelfBeamOccupant(supabase, element_id);
+    if (occupant.viewerBusy) nextStatus = 'approved_queued';
+    parkedId = occupant.parkedId;
   }
 
   const patch: Record<string, unknown> = { status: nextStatus };
@@ -283,6 +290,11 @@ async function approveBooking(booking: Record<string, any>, orig: Embed): Promis
     .update(patch).eq('id', id).eq('status', 'pending');
 
   if (updErr) {
+    // Put the self beam back up; the viewer beam didn't go live.
+    if (parkedId !== null) {
+      await supabase.from('bookings')
+        .update({ status: 'active', ended_at: null }).eq('id', parkedId).eq('status', 'parked');
+    }
     logError('discord/interactions', updErr, { booking_id: id, action: 'approve_db' });
     return updateMsg([{ ...orig, color: RED, footer: { text: '⚠️ DB update failed.' } }]);
   }
