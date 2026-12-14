@@ -120,6 +120,9 @@ export default function MyBeamsSection({
             : isApproved ? '⏳ Queued'
             : isSolanaKickLeaked ? '⚡ Ended early — USDC recoverable'
             : isSolanaLocked ? '✕ Denied — USDC locked'
+            // 2026-12-13: a free send has nothing to refund, and an unanswered one
+            // is denied automatically after 10 min (expire_stale_free_sends).
+            : isDenied && booking.payment_method === 'free' ? '✕ Not approved'
             : isDenied ? '✕ Denied — refund on the way'
             // `expired` = the beam ran its full duration and finished, and
             // `cancelled` = the viewer pulled it before it aired. Neither had
