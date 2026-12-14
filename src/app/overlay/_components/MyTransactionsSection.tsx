@@ -95,6 +95,8 @@ function statusLabel(row: TxRow): { text: string; color: string } {
   if (row.status === 'pending') return { text: 'pending', color: 'var(--casi-text-muted)' };
   if (row.status === 'expired') return { text: 'aired', color: 'var(--casi-text-mid)' };
   if (row.status === 'approved') return { text: 'aired', color: 'var(--casi-text-mid)' };
+  // Free sends: nothing to refund, and unanswered ones are denied after 10 min.
+  if (row.status === 'denied' && row.payment_method === 'free') return { text: 'not approved', color: '#f87171' };
   if (row.status === 'denied') return { text: 'denied · refunded', color: '#f87171' };
   if (row.status === 'cancelled') return { text: 'cancelled', color: 'var(--casi-text-muted)' };
   return { text: row.status, color: 'var(--casi-text-muted)' };
